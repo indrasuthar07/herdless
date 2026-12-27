@@ -1,0 +1,55 @@
+name: Foundation
+
+on: pull_request
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Go ${{ matrix.go }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        go: ['1.26.12', '1.27.5']
+    env:
+      CGO_ENABLED: '1'
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ matrix.go }}
+          cache: false
+
+      - name: Check the selected toolchain
+        env:
+          EXPECTED_GO: go${{ matrix.go }}
+        run: |
+          go version
+          test "$(go env GOVERSION)" = "$EXPECTED_GO"
+          cc --version
+
+      - name: Install development tools
+        run: |
+          export GOBIN="$RUNNER_TEMP/herdless-tools"
+          mkdir -p "$GOBIN"
+          go install honnef.co/go/tools/cmd/staticcheck@v0.8.2
+          go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+          go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+          echo "$GOBIN" >> "$GITHUB_PATH"
+
+      - name: Lint the workflow
+        run: actionlint .github/workflows/ci.yml
+
+      - name: Run foundation checks
+        run: bash scripts/check.sh
