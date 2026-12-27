@@ -26,8 +26,11 @@ profile.cov
 go.work
 go.work.sum
 
-# env file
+# Private environment settings and local run output
 .env
+.env.*
+!.env.example
+/runs/
 
 # Editor/IDE
 # .idea/
