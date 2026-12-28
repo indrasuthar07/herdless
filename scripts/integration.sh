@@ -71,12 +71,19 @@ printf 'PostgreSQL healthy on %s\n' "$address"
 
 # Ignore workstation database defaults, including pgx service files.
 unset DATABASE_URL "${!PG@}"
+printf 'Applying catalogue migrations\n'
+DATABASE_URL="postgres://herdless:${HERDLESS_TEST_PASSWORD}@${address}/${project}?sslmode=disable" \
+    go run ./cmd/migrate
+
 go test -race -tags=integration -p=1 -count=1 -timeout=3m -v ./... | awk '
     { print }
     /^--- PASS: TestIntegrationPoolPing / { ping = 1 }
     /^--- PASS: TestIntegrationPoolAcquireCancellation / { cancel = 1 }
+    /^--- PASS: TestIntegrationMigrate / { migrate = 1 }
+    /^--- PASS: TestIntegrationMigrationCancellation / { locks = 1 }
+    /^--- PASS: TestIntegrationCatalogueConstraints / { constraints = 1 }
     END {
-        if (!ping || !cancel) {
+        if (!ping || !cancel || !migrate || !locks || !constraints) {
             print "Required PostgreSQL integration tests did not pass." > "/dev/stderr"
             exit 1
         }
