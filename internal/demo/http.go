@@ -57,6 +57,21 @@ func (h *Handler) BeginDrain() {
 	h.draining.Store(true)
 }
 
+// Each listener exposes only its own routes. A request lives independently
+// of the service signal so admitted work can finish during shutdown.
+func (h *Handler) routes(private bool) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		probe := r.URL.Path == "/healthz" || r.URL.Path == "/readyz"
+		if probe != private {
+			writeError(w, http.StatusNotFound, "not_found", "Route not found", false)
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), requestTimeout)
+		defer cancel()
+		h.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
 func (h *Handler) available(w http.ResponseWriter) bool {
 	switch {
 	case h.draining.Load():

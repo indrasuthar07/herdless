@@ -4,6 +4,7 @@ package demo
 import (
 	"errors"
 	"fmt"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -17,6 +18,11 @@ const (
 	maxActiveDetails        = 256
 	maxBodyBytes            = 16 << 10
 
+	maxHTTPConnections  = 512
+	maxAdminConnections = 16
+	requestTimeout      = 2 * time.Second
+	drainTimeout        = 15 * time.Second
+
 	maxConnections = 12
 	auxiliarySlots = 4
 	maxSourceSlots = maxConnections - auxiliarySlots
@@ -29,14 +35,16 @@ const (
 
 // Config holds validated settings for one shared pool. Construct it with ReadConfig.
 type Config struct {
-	pool           *pgxpool.Config
-	sourceSlots    int
-	acquireTimeout time.Duration
+	httpAddr, adminAddr string
+	pool                *pgxpool.Config
+	sourceSlots         int
+	acquireTimeout      time.Duration
 }
 
-// ReadConfig accepts only the demo's database settings. It parses DATABASE_URL
-// without dialing. Optional limits may lower the deployment ceilings.
+// ReadConfig validates database settings and loopback listeners without dialing.
+// Optional limits may lower the deployment ceilings.
 func ReadConfig(settings map[string]string) (Config, error) {
+	httpAddr, adminAddr := "127.0.0.1:8080", "127.0.0.1:9091"
 	connections, sources := maxConnections, maxSourceSlots
 	acquire, ping, statement, lock := maxAcquire, maxPing, maxStatement, maxLock
 	for field, value := range settings {
@@ -44,6 +52,16 @@ func ReadConfig(settings map[string]string) (Config, error) {
 		switch field {
 		case "DATABASE_URL":
 			continue
+		case "HTTP_ADDR", "ADMIN_ADDR":
+			addr, err := netip.ParseAddrPort(value)
+			if err != nil || !addr.Addr().IsLoopback() || addr.Addr().Zone() != "" {
+				return Config{}, fmt.Errorf("invalid %s", field)
+			}
+			if field == "HTTP_ADDR" {
+				httpAddr = addr.String()
+			} else {
+				adminAddr = addr.String()
+			}
 		case "DB_MAX_CONNS":
 			connections, err = strconv.Atoi(value)
 		case "REFRESH_LIMIT":
@@ -93,7 +111,10 @@ func ReadConfig(settings map[string]string) (Config, error) {
 	pool.ConnConfig.ConnectTimeout = min(acquire, ping)
 	pool.ConnConfig.RuntimeParams["statement_timeout"] = statement.String()
 	pool.ConnConfig.RuntimeParams["lock_timeout"] = lock.String()
-	return Config{pool: pool, sourceSlots: sources, acquireTimeout: acquire}, nil
+	return Config{
+		httpAddr: httpAddr, adminAddr: adminAddr,
+		pool: pool, sourceSlots: sources, acquireTimeout: acquire,
+	}, nil
 }
 
 // Keep a single explicit target. Only TLS mode belongs in the URL so driver
