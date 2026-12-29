@@ -5,18 +5,21 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/url"
 	"path"
 	"strconv"
 	"sync/atomic"
 )
 
-// Handler serves read-only product detail and lifecycle checks for one demo.
+// Handler serves read-only catalogue routes and lifecycle checks for one demo.
 type Handler struct {
-	mux      http.ServeMux
-	read     func(context.Context, int64, int64) (Product, error)
-	slots    chan struct{}
-	ready    atomic.Bool
-	draining atomic.Bool
+	mux        http.ServeMux
+	read       func(context.Context, int64, int64) (Product, error)
+	list       func(context.Context, int64, ProductQuery) (ProductPage, error)
+	categories func(context.Context, int64) ([]Category, error)
+	slots      chan struct{}
+	ready      atomic.Bool
+	draining   atomic.Bool
 }
 
 // NewHandler accepts a product reader such as catalog.Product. The owner must
@@ -24,6 +27,8 @@ type Handler struct {
 func NewHandler(read func(context.Context, int64, int64) (Product, error)) *Handler {
 	h := &Handler{read: read, slots: make(chan struct{}, maxActiveDetails)}
 	h.mux.HandleFunc("GET /v1/products/{id}", h.Detail)
+	h.mux.HandleFunc("GET /v1/products", h.products)
+	h.mux.HandleFunc("GET /v1/categories", h.taxonomy)
 	h.mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "live"})
 	})
@@ -34,7 +39,7 @@ func NewHandler(read func(context.Context, int64, int64) (Product, error)) *Hand
 	})
 
 	// Override ServeMux's plain-text errors for known paths and unknown routes.
-	for _, route := range []string{"/v1/products/{id}", "/healthz", "/readyz"} {
+	for _, route := range []string{"/v1/products/{id}", "/v1/products", "/v1/categories", "/healthz", "/readyz"} {
 		h.mux.HandleFunc(route, func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Allow", "GET, HEAD")
 			writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Method not allowed", false)
@@ -97,7 +102,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusRequestEntityTooLarge, "body_too_large", "Request body too large", false)
 			return
 		}
-		if r.URL.RawQuery != "" || r.ContentLength != 0 {
+		if (r.URL.RawQuery != "" && r.URL.Path != "/v1/products") || r.ContentLength != 0 {
 			writeError(w, http.StatusBadRequest, "invalid_request", "Unexpected query or body", false)
 			return
 		}
@@ -107,13 +112,86 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // Detail serves a visible product and its review summary for the fixed tenant.
 func (h *Handler) Detail(w http.ResponseWriter, r *http.Request) {
-	raw := r.PathValue("id")
-	id, err := strconv.ParseInt(raw, 10, 64)
-	if err != nil || id <= 0 || strconv.FormatInt(id, 10) != raw {
+	id, ok := positiveID(r.PathValue("id"))
+	if !ok {
 		writeError(w, http.StatusBadRequest, "invalid_id", "Invalid product ID", false)
 		return
 	}
+	h.serveRead(w, r, func(ctx context.Context) (any, error) {
+		p, err := h.read(ctx, syntheticTenantID, id)
+		if err != nil {
+			return nil, err
+		}
+		w.Header().Set("ETag", `"`+strconv.FormatInt(p.Revision, 10)+`"`)
+		return detailResponse{
+			ID: p.ID, Name: p.Name, PriceCents: p.PriceCents, Currency: p.Currency,
+			Revision: p.Revision, ReviewCount: p.ReviewCount, MeanRating: p.MeanRating,
+		}, nil
+	})
+}
 
+func positiveID(raw string) (int64, bool) {
+	id, err := strconv.ParseInt(raw, 10, 64)
+	return id, err == nil && id > 0 && strconv.FormatInt(id, 10) == raw
+}
+
+func parseProductQuery(raw string) (ProductQuery, bool) {
+	values, err := url.ParseQuery(raw)
+	if err != nil {
+		return ProductQuery{}, false
+	}
+	q := ProductQuery{Limit: defaultPageSize}
+	for key, entries := range values {
+		if len(entries) != 1 {
+			return ProductQuery{}, false
+		}
+		value, ok := positiveID(entries[0])
+		if !ok {
+			return ProductQuery{}, false
+		}
+		switch key {
+		case "categoryId":
+			q.CategoryID = value
+		case "after":
+			q.After = value
+		case "limit":
+			if value > maxPageSize {
+				return ProductQuery{}, false
+			}
+			q.Limit = int(value)
+		default:
+			return ProductQuery{}, false
+		}
+	}
+	return q, q.valid()
+}
+
+func (h *Handler) products(w http.ResponseWriter, r *http.Request) {
+	q, ok := parseProductQuery(r.URL.RawQuery)
+	if !ok {
+		writeError(w, http.StatusBadRequest, "invalid_query", "Invalid product query", false)
+		return
+	}
+	h.serveRead(w, r, func(ctx context.Context) (any, error) {
+		if h.list == nil {
+			return nil, errors.New("product list unavailable")
+		}
+		return h.list(ctx, syntheticTenantID, q)
+	})
+}
+
+func (h *Handler) taxonomy(w http.ResponseWriter, r *http.Request) {
+	h.serveRead(w, r, func(ctx context.Context) (any, error) {
+		if h.categories == nil {
+			return nil, errors.New("categories unavailable")
+		}
+		items, err := h.categories(ctx, syntheticTenantID)
+		return map[string][]Category{"items": items}, err
+	})
+}
+
+// All business reads share one admission limit, including response encoding.
+func (h *Handler) serveRead(w http.ResponseWriter, r *http.Request, read func(context.Context) (any, error)) {
 	select {
 	case h.slots <- struct{}{}:
 		defer func() { <-h.slots }()
@@ -126,10 +204,10 @@ func (h *Handler) Detail(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := r.Context()
-	var p Product
-	err = ctx.Err()
+	var result any
+	err := ctx.Err()
 	if err == nil {
-		p, err = h.read(ctx, syntheticTenantID, id)
+		result, err = read(ctx)
 	}
 	switch {
 	case errors.Is(err, context.Canceled):
@@ -141,11 +219,7 @@ func (h *Handler) Detail(w http.ResponseWriter, r *http.Request) {
 	case err != nil:
 		writeError(w, http.StatusServiceUnavailable, "unavailable", "Service unavailable", true)
 	default:
-		w.Header().Set("ETag", `"`+strconv.FormatInt(p.Revision, 10)+`"`)
-		writeJSON(w, http.StatusOK, detailResponse{
-			ID: p.ID, Name: p.Name, PriceCents: p.PriceCents, Currency: p.Currency,
-			Revision: p.Revision, ReviewCount: p.ReviewCount, MeanRating: p.MeanRating,
-		})
+		writeJSON(w, http.StatusOK, result)
 	}
 }
 
