@@ -13,6 +13,10 @@ import (
 )
 
 const (
+	syntheticTenantID int64 = 1
+	maxActiveDetails        = 256
+	maxBodyBytes            = 16 << 10
+
 	maxConnections = 12
 	auxiliarySlots = 4
 	maxSourceSlots = maxConnections - auxiliarySlots

@@ -1,0 +1,194 @@
+package demo
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+)
+
+func request(t *testing.T, h http.Handler, method, target string) *httptest.ResponseRecorder {
+	t.Helper()
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), method, target, nil))
+	if w.Header().Get("Content-Type") != "application/json" || !json.Valid(w.Body.Bytes()) {
+		t.Fatal("expected a JSON response")
+	}
+	return w
+}
+
+func checkHTTPError(t *testing.T, w *httptest.ResponseRecorder, status int, code string, retryable bool) {
+	t.Helper()
+	var body struct {
+		Error struct {
+			Code      string
+			Message   string
+			Retryable *bool
+		}
+	}
+	dec := json.NewDecoder(w.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&body); err != nil || w.Code != status || body.Error.Code != code ||
+		body.Error.Message == "" || strings.Contains(body.Error.Message, "canary") ||
+		body.Error.Retryable == nil || *body.Error.Retryable != retryable || w.Header().Get("ETag") != "" {
+		t.Fatalf("expected safe JSON error %d %s, got %d %s", status, code, w.Code, body.Error.Code)
+	}
+}
+
+func TestHTTPDetail(t *testing.T) {
+	calls := 0
+	h := NewHandler(func(ctx context.Context, tenant, id int64) (Product, error) {
+		calls++
+		if ctx.Err() != nil || tenant != 1 || id != math.MaxInt64 {
+			t.Fatal("incorrect tenant, product ID or context")
+		}
+		return Product{ID: id, Name: "Mug", PriceCents: 2400, Currency: "USD",
+			Revision: 9007199254740993, Description: "canary", SKU: "canary"}, nil
+	})
+	h.SetReady(true)
+	r := httptest.NewRequest("GET", "/v1/products/9223372036854775807", nil)
+	r.Header.Set("X-Tenant-ID", "2")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	const want = `{"id":"9223372036854775807","name":"Mug","priceCents":2400,"currency":"USD","revision":"9007199254740993","reviewCount":0,"meanRating":null}`
+	if calls != 1 || w.Code != 200 || w.Header().Get("ETag") != `"9007199254740993"` ||
+		w.Header().Get("Content-Type") != "application/json" || w.Body.String() != want {
+		t.Fatal("expected a public product, exact string ID and revision, null rating and quoted ETag")
+	}
+}
+
+func TestHTTPInvalidRequests(t *testing.T) {
+	h := NewHandler(func(context.Context, int64, int64) (Product, error) {
+		t.Fatal("rejected request invoked the repository")
+		return Product{}, nil
+	})
+	h.SetReady(true)
+	for _, id := range []string{"0", "-1", "+1", "01", "1.0", "1e2", "canary", "9223372036854775808"} {
+		w := request(t, h, "GET", "/v1/products/"+id)
+		checkHTTPError(t, w, 400, "invalid_id", false)
+	}
+	for _, target := range []string{"/v1/products/", "/v1/products/%31", "/v1/products/../101", "/v1//products/101"} {
+		checkHTTPError(t, request(t, h, "GET", target), 400, "invalid_path", false)
+	}
+	for _, target := range []string{"/v1/products/1?tenant=2", "/v1/products/1?id=2&id=3", "/readyz?probe=1"} {
+		checkHTTPError(t, request(t, h, "GET", target), 400, "invalid_request", false)
+	}
+	for _, method := range []string{"POST", "PUT", "PATCH", "DELETE"} {
+		w := request(t, h, method, "/v1/products/1")
+		checkHTTPError(t, w, 405, "method_not_allowed", false)
+		if w.Header().Get("Allow") != "GET, HEAD" {
+			t.Fatal("missing read-only Allow header")
+		}
+	}
+	checkHTTPError(t, request(t, h, "GET", "/unknown"), 404, "not_found", false)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest("GET", "/v1/products/1", strings.NewReader(strings.Repeat("x", 16385))))
+	checkHTTPError(t, w, 413, "body_too_large", false)
+}
+
+func TestHTTPReadErrors(t *testing.T) {
+	for _, tc := range []struct {
+		err    error
+		status int
+		code   string
+		retry  bool
+	}{
+		{ErrProductNotFound, 404, "not_found", false},
+		{context.DeadlineExceeded, 504, "timeout", true},
+		{context.Canceled, 408, "canceled", false},
+		{errors.New("pool unavailable"), 503, "unavailable", true},
+	} {
+		h := NewHandler(func(context.Context, int64, int64) (Product, error) {
+			return Product{}, fmt.Errorf("canary: %w", tc.err)
+		})
+		h.SetReady(true)
+		checkHTTPError(t, request(t, h, "GET", "/v1/products/101"), tc.status, tc.code, tc.retry)
+	}
+	h := NewHandler(func(context.Context, int64, int64) (Product, error) {
+		return Product{MeanRating: new(math.NaN())}, nil
+	})
+	h.SetReady(true)
+	checkHTTPError(t, request(t, h, "GET", "/v1/products/101"), 500, "internal", false)
+}
+
+func TestHTTPLifecycle(t *testing.T) {
+	h := NewHandler(func(context.Context, int64, int64) (Product, error) {
+		t.Fatal("lifecycle checks and unready reads must not query the database")
+		return Product{}, nil
+	})
+	checkStatus := func(path, status string) {
+		t.Helper()
+		w := request(t, h, "GET", path)
+		if w.Code != 200 || w.Body.String() != `{"status":"`+status+`"}` {
+			t.Fatalf("expected %s", status)
+		}
+	}
+	checkHTTPError(t, request(t, h, "GET", "/readyz"), 503, "unavailable", true)
+	h.SetReady(true)
+	checkStatus("/readyz", "ready")
+	h.SetReady(false)
+	checkStatus("/healthz", "live")
+	checkHTTPError(t, request(t, h, "GET", "/readyz"), 503, "unavailable", true)
+	checkHTTPError(t, request(t, h, "GET", "/v1/products/101"), 503, "unavailable", true)
+	h.SetReady(true)
+	h.BeginDrain()
+	h.SetReady(true) // A late dependency check cannot undo shutdown.
+	checkStatus("/healthz", "live")
+	checkHTTPError(t, request(t, h, "GET", "/readyz"), 503, "draining", true)
+	checkHTTPError(t, request(t, h, "GET", "/v1/products/101"), 503, "draining", true)
+}
+
+func TestHTTPAdmissionAndCancellation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	started := make(chan struct{})
+	h := NewHandler(func(ctx context.Context, _, id int64) (Product, error) {
+		if id == 101 {
+			close(started)
+			<-ctx.Done()
+			return Product{}, ctx.Err()
+		}
+		return Product{ID: id, Revision: 1, ReviewCount: 5, MeanRating: new(2.8)}, nil
+	})
+	h.slots = make(chan struct{}, 1)
+	h.SetReady(true)
+	read, stop := context.WithCancel(ctx)
+	defer stop()
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequestWithContext(read, "GET", "/v1/products/101", nil))
+		done <- w
+	}()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("reader did not start")
+	}
+
+	w := request(t, h, "GET", "/v1/products/102")
+	checkHTTPError(t, w, 503, "capacity", true)
+	if w.Header().Get("Retry-After") == "" || request(t, h, "GET", "/healthz").Code != 200 {
+		t.Fatal("missing retry hint or liveness blocked behind detail")
+	}
+	checkHTTPError(t, request(t, h, "GET", "/v1/products/0"), 400, "invalid_id", false)
+	stop()
+	select {
+	case w = <-done:
+		checkHTTPError(t, w, 408, "canceled", false)
+	case <-ctx.Done():
+		t.Fatal("read did not stop after cancellation")
+	}
+	w = request(t, h, "GET", "/v1/products/102")
+	var got detailResponse
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &got) != nil ||
+		got.ReviewCount != 5 || got.MeanRating == nil || *got.MeanRating != 2.8 {
+		t.Fatal("expected a successful read after the canceled request released its slot")
+	}
+}
