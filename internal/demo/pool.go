@@ -9,6 +9,9 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
+// The source read budget includes admission, pool acquisition and the scan.
+const maxSourceRead = time.Second
+
 // Pool shares one PostgreSQL pool across two independent admission limits.
 // Use a single instance for the lifetime of the demo process.
 type Pool struct {
@@ -67,8 +70,9 @@ func (p *Pool) Close() {
 	p.db.Close()
 }
 
-// WithSource lends one connection for a source read. The callback must use
-// the caller's context, finish all scans and never retain the connection.
+// WithSource lends one connection through the process-wide source gate (at
+// most eight readers). Admission and acquisition share one timeout. The callback
+// must use the caller's context, finish all scans and never retain the connection.
 func (p *Pool) WithSource(ctx context.Context, use func(*pgx.Conn) error) error {
 	return p.withConn(ctx, p.source, use)
 }
