@@ -1,9 +1,9 @@
-// Command api serves the local read-only catalogue and private health checks.
+// Command api serves the local catalogue, private health checks and metrics.
 package main
 
 import (
 	"context"
-	"fmt"
+	"log/slog"
 	"os"
 	"os/signal"
 	"syscall"
@@ -13,7 +13,8 @@ import (
 
 func main() {
 	if err := run(); err != nil {
-		fmt.Fprintln(os.Stderr, "api:", err)
+		logger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
+		logger.Error("API failed", "component", "api", "stage", "run", "code", "api_failed", "mode", "direct")
 		os.Exit(1)
 	}
 }

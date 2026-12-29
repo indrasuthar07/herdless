@@ -3,6 +3,7 @@ package demo
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -30,13 +31,40 @@ type Catalog struct {
 	onQueryStart func()
 }
 
-// NewCatalog borrows pool. An optional query observer must be concurrency-safe
-// and return immediately. It runs once just before each SQL attempt.
+// NewCatalog borrows pool. The optional pre-query hook is for test barriers
+// only. The API leaves it nil. No experimental delay is enabled before P02.
 func NewCatalog(pool *Pool, onQueryStart func()) *Catalog {
 	if onQueryStart == nil {
 		onQueryStart = func() {}
 	}
 	return &Catalog{pool: pool, onQueryStart: onQueryStart}
+}
+
+// Admission and acquisition share a deadline. Failed waits produce no SQL
+// start. Only time spent inside the driver and scanning rows is query time.
+func (c *Catalog) withQuery(ctx context.Context, operation string,
+	acquire func(context.Context, func(*pgx.Conn) error) error, query func(*pgx.Conn) error) error {
+	m := c.pool.metrics
+	start := time.Now()
+	acquired := false
+	err := acquire(ctx, func(conn *pgx.Conn) error {
+		acquired = true
+		if m != nil {
+			m.wait.Observe(time.Since(start).Seconds())
+		}
+		c.onQueryStart()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if m != nil {
+			defer m.ObserveQuery(operation)()
+		}
+		return query(conn)
+	})
+	if !acquired && m != nil {
+		m.wait.Observe(time.Since(start).Seconds())
+	}
+	return err
 }
 
 const productSQL = `
@@ -57,8 +85,7 @@ func (c *Catalog) Product(ctx context.Context, tenantID, productID int64) (Produ
 	defer cancel()
 
 	var p Product
-	err := c.pool.WithSource(ctx, func(conn *pgx.Conn) error {
-		c.onQueryStart()
+	err := c.withQuery(ctx, "detail", c.pool.WithSource, func(conn *pgx.Conn) error {
 		err := conn.QueryRow(ctx, productSQL, tenantID, productID).Scan(
 			&p.ID, &p.CategoryID, &p.SKU, &p.Name, &p.Description,
 			&p.PriceCents, &p.Currency, &p.Revision, &p.ReviewCount, &p.MeanRating,

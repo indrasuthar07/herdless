@@ -76,9 +76,9 @@ func (c *Catalog) ListProducts(ctx context.Context, tenantID int64, q ProductQue
 	var items []ProductSummary
 	var err error
 	if q.CategoryID == 0 {
-		items, err = readList[ProductSummary](ctx, c, productsSQL, tenantID, q.After, q.Limit+1)
+		items, err = readList[ProductSummary](ctx, c, "products", productsSQL, tenantID, q.After, q.Limit+1)
 	} else {
-		items, err = readList[ProductSummary](ctx, c, productsByCategorySQL, tenantID, q.CategoryID, q.After, q.Limit+1)
+		items, err = readList[ProductSummary](ctx, c, "products", productsByCategorySQL, tenantID, q.CategoryID, q.After, q.Limit+1)
 	}
 	if err != nil {
 		return ProductPage{}, err
@@ -96,17 +96,16 @@ func (c *Catalog) Categories(ctx context.Context, tenantID int64) ([]Category, e
 	if tenantID <= 0 {
 		return nil, errors.New("invalid category query")
 	}
-	return readList[Category](ctx, c, categoriesSQL, tenantID, maxCategories)
+	return readList[Category](ctx, c, "categories", categoriesSQL, tenantID, maxCategories)
 }
 
 // CollectRows scans and closes the bounded result before returning the
 // connection. Keep driver diagnostics out of the caller-visible error.
-func readList[T any](ctx context.Context, c *Catalog, sql string, args ...any) ([]T, error) {
+func readList[T any](ctx context.Context, c *Catalog, operation, sql string, args ...any) ([]T, error) {
 	ctx, cancel := context.WithTimeout(ctx, maxSourceRead)
 	defer cancel()
 	var items []T
-	err := c.pool.WithAuxiliary(ctx, func(conn *pgx.Conn) error {
-		c.onQueryStart()
+	err := c.withQuery(ctx, operation, c.pool.WithAuxiliary, func(conn *pgx.Conn) error {
 		rows, err := conn.Query(ctx, sql, args...)
 		if err == nil {
 			items, err = pgx.CollectRows(rows, pgx.RowToStructByPos[T])

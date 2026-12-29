@@ -6,8 +6,10 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"log/slog"
 	"net"
 	"net/http"
+	"os"
 	"sync"
 	"time"
 
@@ -34,6 +36,8 @@ func Run(ctx context.Context, cfg Config, source fs.FS) error {
 	}
 	catalog := NewCatalog(pool, nil)
 	h := NewHandler(catalog.Product)
+	h.metrics.logger = slog.New(slog.NewJSONHandler(os.Stderr, nil))
+	pool.metrics = h.metrics
 	h.list = catalog.ListProducts
 	h.categories = catalog.Categories
 	h.reviews = catalog.Reviews
@@ -63,11 +67,16 @@ func schemaReady(ctx context.Context, pool *Pool, batch []migration) bool {
 	ctx, cancel := context.WithTimeout(ctx, maxPing)
 	defer cancel()
 	err := pool.WithAuxiliary(ctx, func(conn *pgx.Conn) (err error) {
+		pool.metrics.probeStart() // BEGIN
 		tx, err := conn.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
 		if err != nil {
 			return err
 		}
-		defer func() { err = errors.Join(err, Rollback(tx)) }()
+		defer func() {
+			pool.metrics.probeStart() // ROLLBACK
+			err = errors.Join(err, Rollback(tx))
+		}()
+		pool.metrics.probeStart() // ledger SELECT
 		applied, err := checkLedger(ctx, tx, batch)
 		if err != nil {
 			return err

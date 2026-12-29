@@ -16,6 +16,7 @@ import (
 // Handler serves read-only catalogue routes and lifecycle checks for one demo.
 type Handler struct {
 	mux        http.ServeMux
+	metrics    *Metrics
 	read       func(context.Context, int64, int64) (Product, error)
 	list       func(context.Context, int64, ProductQuery) (ProductPage, error)
 	categories func(context.Context, int64) ([]Category, error)
@@ -29,7 +30,7 @@ type Handler struct {
 // NewHandler accepts a product reader such as catalog.Product. The owner must
 // call SetReady after checking the required dependencies and schema.
 func NewHandler(read func(context.Context, int64, int64) (Product, error)) *Handler {
-	h := &Handler{read: read, slots: make(chan struct{}, maxActiveDetails)}
+	h := &Handler{read: read, metrics: NewMetrics(), slots: make(chan struct{}, maxActiveDetails)}
 	h.mux.HandleFunc("GET /v1/products/{id}", h.Detail)
 	h.mux.HandleFunc("GET /v1/products", h.products)
 	h.mux.HandleFunc("GET /v1/categories", h.taxonomy)
@@ -75,13 +76,17 @@ func (h *Handler) BeginDrain() {
 // of the service signal so admitted work can finish during shutdown.
 func (h *Handler) routes(private bool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		probe := r.URL.Path == "/healthz" || r.URL.Path == "/readyz"
-		if probe != private {
+		internal := r.URL.Path == "/healthz" || r.URL.Path == "/readyz" || r.URL.Path == "/metrics"
+		if internal != private {
 			writeError(w, http.StatusNotFound, "not_found", "Route not found", false)
 			return
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), requestTimeout)
 		defer cancel()
+		if private {
+			h.dispatch(w, r.WithContext(ctx), true)
+			return
+		}
 		h.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
@@ -98,8 +103,30 @@ func (h *Handler) available(w http.ResponseWriter) bool {
 	return false
 }
 
-// ServeHTTP rejects unexpected inputs before dispatching to the read-only mux.
+// All business responses go through writeJSON, which sends an explicit status.
+type statusWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *statusWriter) WriteHeader(status int) {
+	w.status = status
+	w.ResponseWriter.WriteHeader(status)
+}
+
+// ServeHTTP records one observation per business response, including rejections.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/healthz" || r.URL.Path == "/readyz" {
+		h.dispatch(w, r, false)
+		return
+	}
+	start := time.Now()
+	response := &statusWriter{ResponseWriter: w, status: http.StatusOK}
+	h.dispatch(response, r, false)
+	h.metrics.observeHTTP(r.Pattern, response.status, time.Since(start))
+}
+
+func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request, private bool) {
 	w.Header().Set("Cache-Control", "no-store")
 	// Reject paths that ServeMux would redirect or unescape into another ID.
 	if r.URL.RawPath != "" || path.Clean(r.URL.Path) != r.URL.Path {
@@ -117,6 +144,15 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "invalid_request", "Unexpected query or body", false)
 			return
 		}
+	}
+	if private && r.URL.Path == "/metrics" {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Method not allowed", false)
+			return
+		}
+		h.metrics.scrape(w, r)
+		return
 	}
 	h.mux.ServeHTTP(w, r)
 }

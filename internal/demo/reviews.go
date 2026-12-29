@@ -65,7 +65,7 @@ func (c *Catalog) Reviews(ctx context.Context, tenantID, productID int64, after 
 		Body      *string
 		CreatedAt *time.Time
 	}
-	rows, err := readList[row](ctx, c, reviewsSQL, tenantID, productID, before, id, limit+1)
+	rows, err := readList[row](ctx, c, "reviews", reviewsSQL, tenantID, productID, before, id, limit+1)
 	if err != nil {
 		return ReviewPage{}, err
 	}
@@ -129,7 +129,7 @@ func (c *Catalog) Trending(ctx context.Context, tenantID int64, limit int) (Tren
 		ProductID   *int64
 		ReviewCount *int64
 	}
-	rows, err := readList[row](ctx, c, trendingSQL, tenantID, limit)
+	rows, err := readList[row](ctx, c, "trending", trendingSQL, tenantID, limit)
 	if err != nil {
 		return TrendingResult{}, err
 	}
