@@ -75,6 +75,10 @@ printf 'Applying catalogue migrations\n'
 DATABASE_URL="postgres://herdless:${HERDLESS_TEST_PASSWORD}@${address}/${project}?sslmode=disable" \
     go run ./cmd/migrate
 
+printf 'Seeding small catalogue\n'
+DATABASE_URL="postgres://herdless:${HERDLESS_TEST_PASSWORD}@${address}/${project}?sslmode=disable" \
+    DATASET_SIZE=small FIXTURE_SEED=42 REVIEWS_PER_PRODUCT=5 go run ./cmd/seed
+
 go test -race -tags=integration -p=1 -count=1 -timeout=3m -v ./... | awk '
     { print }
     /^--- PASS: TestIntegrationPoolPing / { ping = 1 }
@@ -82,8 +86,12 @@ go test -race -tags=integration -p=1 -count=1 -timeout=3m -v ./... | awk '
     /^--- PASS: TestIntegrationMigrate / { migrate = 1 }
     /^--- PASS: TestIntegrationMigrationCancellation / { locks = 1 }
     /^--- PASS: TestIntegrationCatalogueConstraints / { constraints = 1 }
+    /^--- PASS: TestIntegrationSeed / { seed = 1 }
+    /^--- PASS: TestIntegrationSeedZeroReviews / { empty = 1 }
+    /^--- PASS: TestIntegrationSeedRollback / { rollback = 1 }
+    /^--- PASS: TestLargeFixtureGenerator / { large = 1 }
     END {
-        if (!ping || !cancel || !migrate || !locks || !constraints) {
+        if (!ping || !cancel || !migrate || !locks || !constraints || !seed || !empty || !rollback || !large) {
             print "Required PostgreSQL integration tests did not pass." > "/dev/stderr"
             exit 1
         }
