@@ -174,7 +174,7 @@ func TestHTTPAdmissionAndCancellation(t *testing.T) {
 
 	w := request(t, h, "GET", "/v1/products/102")
 	checkHTTPError(t, w, 503, "capacity", true)
-	for _, path := range []string{"/v1/products", "/v1/categories"} {
+	for _, path := range []string{"/v1/products", "/v1/categories", "/v1/products/101/reviews", "/v1/trending"} {
 		checkHTTPError(t, request(t, h, "GET", path), 503, "capacity", true)
 	}
 	if w.Header().Get("Retry-After") == "" || request(t, h, "GET", "/healthz").Code != 200 {
@@ -241,7 +241,7 @@ func TestHTTPProductPages(t *testing.T) {
 	}
 	checkHTTPError(t, request(t, h, "GET", "/v1/products?categoryId=100&after=9223372036854775807&limit=50"), 503, "unavailable", true)
 	h.BeginDrain()
-	for _, path := range []string{"/v1/products", "/v1/categories"} {
+	for _, path := range []string{"/v1/products", "/v1/categories", "/v1/products/101/reviews", "/v1/trending"} {
 		checkHTTPError(t, request(t, h, "GET", path), 503, "draining", true)
 	}
 	if calls != 4 || len(h.slots) != 0 {
@@ -267,7 +267,79 @@ func TestHTTPProductQueryValidation(t *testing.T) {
 		checkHTTPError(t, request(t, h, "GET", "/v1/products?"+query), 400, "invalid_query", false)
 	}
 	checkHTTPError(t, request(t, h, "GET", "/v1/categories?limit=1"), 400, "invalid_request", false)
-	for _, path := range []string{"/v1/products", "/v1/categories"} {
+	for _, path := range []string{"/v1/products", "/v1/categories", "/v1/products/101/reviews", "/v1/trending"} {
 		checkHTTPError(t, request(t, h, "POST", path), 405, "method_not_allowed", false)
+	}
+}
+
+func TestHTTPReviewRoutes(t *testing.T) {
+	h := NewHandler(func(context.Context, int64, int64) (Product, error) {
+		t.Fatal("review request reached detail")
+		return Product{}, nil
+	})
+	h.SetReady(true)
+	const stamp = "2025-01-01T00:00:00.123456Z"
+	at := time.Date(2025, 1, 1, 0, 0, 0, 123456000, time.UTC)
+	cursor := ReviewCursor{CreatedAt: at, ID: 9007199254740993}
+	h.reviews = func(_ context.Context, tenant, product int64, after *ReviewCursor, limit int) (ReviewPage, error) {
+		if tenant != 1 {
+			t.Fatal("wrong tenant")
+		}
+		switch {
+		case product == 102:
+			return ReviewPage{}, ErrProductNotFound
+		case product == 101 && after == nil && limit == 1:
+			item := Review{ID: cursor.ID, Rating: 5, Body: "Nice", CreatedAt: at}
+			return ReviewPage{Items: []Review{item}, Next: &cursor}, nil
+		case product == 101 && after != nil && *after == cursor && limit == 20:
+			return ReviewPage{Items: []Review{}}, nil
+		default:
+			t.Fatal("unexpected review arguments")
+			return ReviewPage{}, nil
+		}
+	}
+	h.trending = func(_ context.Context, tenant int64, limit int) (TrendingResult, error) {
+		if tenant != 1 {
+			t.Fatal("wrong ranking tenant")
+		}
+		if limit == 1 {
+			return TrendingResult{}, context.DeadlineExceeded
+		}
+		if limit != 20 {
+			t.Fatal("wrong default ranking limit")
+		}
+		return TrendingResult{AsOf: at, Items: []TrendingProduct{{ProductID: cursor.ID, ReviewCount: 3}}}, nil
+	}
+	for _, tc := range []struct{ path, body string }{
+		{"/v1/products/101/reviews?limit=1", `{"items":[{"id":"9007199254740993","rating":5,"body":"Nice","createdAt":"2025-01-01T00:00:00.123456Z"}],"next":{"createdAt":"2025-01-01T00:00:00.123456Z","id":"9007199254740993"}}`},
+		{"/v1/products/101/reviews?afterCreatedAt=" + stamp + "&afterId=9007199254740993", `{"items":[],"next":null}`},
+		{"/v1/trending", `{"asOf":"2025-01-01T00:00:00.123456Z","items":[{"productId":"9007199254740993","reviewCount":3}]}`},
+	} {
+		w := request(t, h, "GET", tc.path)
+		if w.Code != 200 || w.Body.String() != tc.body {
+			t.Fatalf("unexpected response from %s", tc.path)
+		}
+	}
+	checkHTTPError(t, request(t, h, "GET", "/v1/products/102/reviews"), 404, "not_found", false)
+	checkHTTPError(t, request(t, h, "GET", "/v1/trending?limit=1"), 504, "timeout", true)
+}
+
+func TestHTTPReviewValidation(t *testing.T) {
+	h := NewHandler(func(context.Context, int64, int64) (Product, error) {
+		t.Fatal("invalid request reached detail")
+		return Product{}, nil
+	})
+	h.SetReady(true)
+	checkHTTPError(t, request(t, h, "GET", "/v1/products/01/reviews"), 400, "invalid_id", false)
+	const stamp = "afterCreatedAt=2025-01-01T00:00:00Z"
+	for _, query := range []string{
+		"limit=0", "limit=51", "limit=1&limit=2", "tenant=2", "afterId=1", stamp,
+		stamp + "&afterId=01", stamp + "&afterId=1&afterId=2", stamp + "&afterId=1&other=2",
+		"afterId=1&afterCreatedAt=bad", "afterId=1&afterCreatedAt=2025-01-01T00:00:00.0000001Z",
+	} {
+		checkHTTPError(t, request(t, h, "GET", "/v1/products/101/reviews?"+query), 400, "invalid_query", false)
+	}
+	for _, query := range []string{"limit=0", "limit=21", "limit=2&limit=1", "asOf=now", "tenant=2", "limit=%zz"} {
+		checkHTTPError(t, request(t, h, "GET", "/v1/trending?"+query), 400, "invalid_query", false)
 	}
 }

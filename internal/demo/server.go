@@ -36,6 +36,8 @@ func Run(ctx context.Context, cfg Config, source fs.FS) error {
 	h := NewHandler(catalog.Product)
 	h.list = catalog.ListProducts
 	h.categories = catalog.Categories
+	h.reviews = catalog.Reviews
+	h.trending = catalog.Trending
 	s := newServer(h, pool)
 	return s.serve(ctx, public, admin, func(ctx context.Context) bool {
 		return schemaReady(ctx, pool, batch)

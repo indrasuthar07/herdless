@@ -8,7 +8,9 @@ import (
 	"net/url"
 	"path"
 	"strconv"
+	"strings"
 	"sync/atomic"
+	"time"
 )
 
 // Handler serves read-only catalogue routes and lifecycle checks for one demo.
@@ -17,6 +19,8 @@ type Handler struct {
 	read       func(context.Context, int64, int64) (Product, error)
 	list       func(context.Context, int64, ProductQuery) (ProductPage, error)
 	categories func(context.Context, int64) ([]Category, error)
+	reviews    func(context.Context, int64, int64, *ReviewCursor, int) (ReviewPage, error)
+	trending   func(context.Context, int64, int) (TrendingResult, error)
 	slots      chan struct{}
 	ready      atomic.Bool
 	draining   atomic.Bool
@@ -29,6 +33,8 @@ func NewHandler(read func(context.Context, int64, int64) (Product, error)) *Hand
 	h.mux.HandleFunc("GET /v1/products/{id}", h.Detail)
 	h.mux.HandleFunc("GET /v1/products", h.products)
 	h.mux.HandleFunc("GET /v1/categories", h.taxonomy)
+	h.mux.HandleFunc("GET /v1/products/{id}/reviews", h.reviewPage)
+	h.mux.HandleFunc("GET /v1/trending", h.trendingPage)
 	h.mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "live"})
 	})
@@ -39,7 +45,10 @@ func NewHandler(read func(context.Context, int64, int64) (Product, error)) *Hand
 	})
 
 	// Override ServeMux's plain-text errors for known paths and unknown routes.
-	for _, route := range []string{"/v1/products/{id}", "/v1/products", "/v1/categories", "/healthz", "/readyz"} {
+	for _, route := range []string{
+		"/v1/products/{id}", "/v1/products", "/v1/categories", "/v1/products/{id}/reviews",
+		"/v1/trending", "/healthz", "/readyz",
+	} {
 		h.mux.HandleFunc(route, func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Allow", "GET, HEAD")
 			writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Method not allowed", false)
@@ -102,7 +111,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusRequestEntityTooLarge, "body_too_large", "Request body too large", false)
 			return
 		}
-		if (r.URL.RawQuery != "" && r.URL.Path != "/v1/products") || r.ContentLength != 0 {
+		acceptsQuery := r.URL.Path == "/v1/products" || r.URL.Path == "/v1/trending" ||
+			(strings.HasPrefix(r.URL.Path, "/v1/products/") && strings.HasSuffix(r.URL.Path, "/reviews"))
+		if (r.URL.RawQuery != "" && !acceptsQuery) || r.ContentLength != 0 {
 			writeError(w, http.StatusBadRequest, "invalid_request", "Unexpected query or body", false)
 			return
 		}
@@ -136,15 +147,12 @@ func positiveID(raw string) (int64, bool) {
 }
 
 func parseProductQuery(raw string) (ProductQuery, bool) {
-	values, err := url.ParseQuery(raw)
-	if err != nil {
+	values, limit, ok := pageParams(raw, maxPageSize)
+	if !ok {
 		return ProductQuery{}, false
 	}
-	q := ProductQuery{Limit: defaultPageSize}
+	q := ProductQuery{Limit: limit}
 	for key, entries := range values {
-		if len(entries) != 1 {
-			return ProductQuery{}, false
-		}
 		value, ok := positiveID(entries[0])
 		if !ok {
 			return ProductQuery{}, false
@@ -154,11 +162,6 @@ func parseProductQuery(raw string) (ProductQuery, bool) {
 			q.CategoryID = value
 		case "after":
 			q.After = value
-		case "limit":
-			if value > maxPageSize {
-				return ProductQuery{}, false
-			}
-			q.Limit = int(value)
 		default:
 			return ProductQuery{}, false
 		}
@@ -187,6 +190,80 @@ func (h *Handler) taxonomy(w http.ResponseWriter, r *http.Request) {
 		}
 		items, err := h.categories(ctx, syntheticTenantID)
 		return map[string][]Category{"items": items}, err
+	})
+}
+
+// pageParams removes the optional limit. Each route validates its remaining fields.
+func pageParams(raw string, maxLimit int) (url.Values, int, bool) {
+	values, err := url.ParseQuery(raw)
+	if err != nil {
+		return nil, 0, false
+	}
+	for _, entries := range values {
+		if len(entries) != 1 {
+			return nil, 0, false
+		}
+	}
+	limit := min(defaultPageSize, maxLimit)
+	if values.Has("limit") {
+		n, ok := positiveID(values.Get("limit"))
+		if !ok || n > int64(maxLimit) {
+			return nil, 0, false
+		}
+		limit = int(n)
+		values.Del("limit")
+	}
+	return values, limit, true
+}
+
+func parseReviewQuery(raw string) (*ReviewCursor, int, bool) {
+	values, limit, ok := pageParams(raw, maxPageSize)
+	if !ok || len(values) == 0 {
+		return nil, limit, ok
+	}
+	if len(values) != 2 {
+		return nil, 0, false
+	}
+	stamp := values.Get("afterCreatedAt")
+	at, err := time.Parse(time.RFC3339Nano, stamp)
+	id, validID := positiveID(values.Get("afterId"))
+	cursor := ReviewCursor{CreatedAt: at, ID: id}
+	if err != nil || !validID || !cursor.valid() || at.UTC().Format(time.RFC3339Nano) != stamp {
+		return nil, 0, false
+	}
+	return &cursor, limit, true
+}
+
+func (h *Handler) reviewPage(w http.ResponseWriter, r *http.Request) {
+	id, ok := positiveID(r.PathValue("id"))
+	if !ok {
+		writeError(w, http.StatusBadRequest, "invalid_id", "Invalid product ID", false)
+		return
+	}
+	after, limit, ok := parseReviewQuery(r.URL.RawQuery)
+	if !ok {
+		writeError(w, http.StatusBadRequest, "invalid_query", "Invalid review query", false)
+		return
+	}
+	h.serveRead(w, r, func(ctx context.Context) (any, error) {
+		if h.reviews == nil {
+			return nil, errors.New("reviews unavailable")
+		}
+		return h.reviews(ctx, syntheticTenantID, id, after, limit)
+	})
+}
+
+func (h *Handler) trendingPage(w http.ResponseWriter, r *http.Request) {
+	values, limit, ok := pageParams(r.URL.RawQuery, maxTrending)
+	if !ok || len(values) != 0 {
+		writeError(w, http.StatusBadRequest, "invalid_query", "Invalid trending query", false)
+		return
+	}
+	h.serveRead(w, r, func(ctx context.Context) (any, error) {
+		if h.trending == nil {
+			return nil, errors.New("trending unavailable")
+		}
+		return h.trending(ctx, syntheticTenantID, limit)
 	})
 }
 

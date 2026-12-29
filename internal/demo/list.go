@@ -5,6 +5,7 @@ import (
 	"errors"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 const (
@@ -113,6 +114,11 @@ func readList[T any](ctx context.Context, c *Catalog, sql string, args ...any) (
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
+			}
+			// A server statement or lock timeout can precede our context deadline.
+			var pgErr *pgconn.PgError
+			if errors.As(err, &pgErr) && (pgErr.Code == "57014" || pgErr.Code == "55P03") {
+				return context.DeadlineExceeded
 			}
 			return errors.New("catalogue query failed")
 		}
