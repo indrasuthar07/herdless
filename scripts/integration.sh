@@ -90,7 +90,12 @@ go test -race -tags=integration -p=1 -count=1 -timeout=3m -v ./... | awk '
     /^--- PASS: TestIntegrationSeedZeroReviews / { empty = 1 }
     /^--- PASS: TestIntegrationSeedRollback / { rollback = 1 }
     /^--- PASS: TestLargeFixtureGenerator / { large = 1 }
+    /^--- PASS: TestCatalogueFlow / { catalogue = 1 }
     END {
+        if (!catalogue) {
+            print "Required TestCatalogueFlow did not pass." > "/dev/stderr"
+            exit 1
+        }
         if (!ping || !cancel || !migrate || !locks || !constraints || !seed || !empty || !rollback || !large) {
             print "Required PostgreSQL integration tests did not pass." > "/dev/stderr"
             exit 1

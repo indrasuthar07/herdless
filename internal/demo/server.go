@@ -34,18 +34,22 @@ func Run(ctx context.Context, cfg Config, source fs.FS) error {
 	if err != nil {
 		return errors.Join(err, admin.Close(), public.Close())
 	}
-	catalog := NewCatalog(pool, nil)
-	h := NewHandler(catalog.Product)
+	h := newCatalogHandler(NewCatalog(pool, nil))
 	h.metrics.logger = slog.New(slog.NewJSONHandler(os.Stderr, nil))
-	pool.metrics = h.metrics
-	h.list = catalog.ListProducts
-	h.categories = catalog.Categories
-	h.reviews = catalog.Reviews
-	h.trending = catalog.Trending
 	s := newServer(h, pool)
 	return s.serve(ctx, public, admin, func(ctx context.Context) bool {
 		return schemaReady(ctx, pool, batch)
 	})
+}
+
+func newCatalogHandler(catalog *Catalog) *Handler {
+	h := NewHandler(catalog.Product)
+	catalog.pool.metrics = h.metrics
+	h.list = catalog.ListProducts
+	h.categories = catalog.Categories
+	h.reviews = catalog.Reviews
+	h.trending = catalog.Trending
+	return h
 }
 
 func listen(ctx context.Context, cfg Config) (net.Listener, net.Listener, error) {

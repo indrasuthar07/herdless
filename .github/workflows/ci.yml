@@ -53,3 +53,46 @@ jobs:
 
       - name: Run foundation checks
         run: bash scripts/check.sh
+
+  compose:
+    name: Validate Compose
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Validate database and API profiles
+        run: |
+          docker compose config --quiet
+          docker compose --profile api config --quiet
+
+  integration:
+    name: Catalogue integration (Go ${{ matrix.go }})
+    needs: compose
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        go: ['1.26.12', '1.27.5']
+    env:
+      CGO_ENABLED: '1'
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ matrix.go }}
+          cache: false
+
+      - name: Run isolated PostgreSQL tests with race detection
+        env:
+          EXPECTED_GO: go${{ matrix.go }}
+        run: |
+          test "$(go env GOVERSION)" = "$EXPECTED_GO"
+          bash scripts/integration.sh
