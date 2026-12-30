@@ -41,7 +41,8 @@ type Config struct {
 	acquireTimeout      time.Duration
 }
 
-// ReadConfig validates database settings and loopback listeners without dialing.
+// ReadConfig validates database settings and listeners without dialing.
+// Only the explicit container profile binds the business port off loopback.
 // Optional limits may lower the deployment ceilings.
 func ReadConfig(settings map[string]string) (Config, error) {
 	httpAddr, adminAddr := "127.0.0.1:8080", "127.0.0.1:9091"
@@ -52,7 +53,15 @@ func ReadConfig(settings map[string]string) (Config, error) {
 		switch field {
 		case "DATABASE_URL":
 			continue
+		case "HERDLESS_CONTAINER":
+			if value != "true" && value != "false" {
+				return Config{}, errors.New("invalid HERDLESS_CONTAINER")
+			}
 		case "HTTP_ADDR", "ADMIN_ADDR":
+			// Compose publishes port 8080 and the image probes loopback 9091.
+			if settings["HERDLESS_CONTAINER"] == "true" {
+				return Config{}, errors.New("container listener addresses are fixed")
+			}
 			addr, err := netip.ParseAddrPort(value)
 			if err != nil || !addr.Addr().IsLoopback() || addr.Addr().Zone() != "" {
 				return Config{}, fmt.Errorf("invalid %s", field)
@@ -82,6 +91,9 @@ func ReadConfig(settings map[string]string) (Config, error) {
 		}
 	}
 
+	if settings["HERDLESS_CONTAINER"] == "true" {
+		httpAddr = "0.0.0.0:8080"
+	}
 	switch {
 	case connections <= auxiliarySlots || connections > maxConnections:
 		return Config{}, errors.New("invalid DB_MAX_CONNS")

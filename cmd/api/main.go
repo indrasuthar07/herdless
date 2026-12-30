@@ -25,7 +25,7 @@ func run() error {
 
 	settings := make(map[string]string)
 	for _, name := range []string{
-		"HTTP_ADDR", "ADMIN_ADDR", "DATABASE_URL", "DB_MAX_CONNS", "REFRESH_LIMIT",
+		"HTTP_ADDR", "ADMIN_ADDR", "HERDLESS_CONTAINER", "DATABASE_URL", "DB_MAX_CONNS", "REFRESH_LIMIT",
 		"DB_ACQUIRE_TIMEOUT", "DB_PING_TIMEOUT", "DB_STATEMENT_TIMEOUT", "DB_LOCK_TIMEOUT",
 	} {
 		if value, ok := os.LookupEnv(name); ok {

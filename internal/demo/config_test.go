@@ -66,8 +66,28 @@ func TestReadConfig(t *testing.T) {
 	}
 }
 
+func TestContainerListeners(t *testing.T) {
+	settings := map[string]string{"DATABASE_URL": testURL, "HERDLESS_CONTAINER": "true"}
+	cfg, err := ReadConfig(settings)
+	if err != nil || cfg.httpAddr != "0.0.0.0:8080" || cfg.adminAddr != "127.0.0.1:9091" {
+		t.Fatal("container must expose only the business listener")
+	}
+	for _, key := range []string{"HTTP_ADDR", "ADMIN_ADDR"} {
+		settings[key] = "127.0.0.1:12345"
+		if _, err := ReadConfig(settings); err == nil {
+			t.Fatal("unexpected container listener override")
+		}
+		delete(settings, key)
+	}
+	settings["HERDLESS_CONTAINER"] = "false"
+	if cfg, err := ReadConfig(settings); err != nil || cfg.httpAddr != "127.0.0.1:8080" {
+		t.Fatal("host listener must remain on loopback")
+	}
+}
+
 func TestReadConfigRejectsInvalidSettings(t *testing.T) {
 	for _, tc := range []struct{ name, field, value string }{
+		{"container mode", "HERDLESS_CONTAINER", "yes"},
 		{"empty URL", "DATABASE_URL", ""},
 		{"wrong scheme", "DATABASE_URL", "http://dsn-canary@localhost/db"},
 		{"missing host", "DATABASE_URL", "postgres:///dsn-canary"},

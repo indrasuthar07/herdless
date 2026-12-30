@@ -1,3 +1,15 @@
+x-api-service: &api-service
+  profiles: ["api"]
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  cpus: 1
+  mem_limit: 256m
+  pids_limit: 64
+  stop_grace_period: 25s
+
+x-database-url: &database-url "postgres://herdless:${HERDLESS_TEST_PASSWORD:-}@postgres:5432/${COMPOSE_PROJECT_NAME}?sslmode=disable"
+
 services:
   postgres:
     image: postgres:18.7-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5
@@ -19,6 +31,37 @@ services:
     cpus: 1
     mem_limit: 512m
     pids_limit: 128
+
+  setup:
+    <<: *api-service
+    build:
+      context: .
+      target: setup
+      args:
+        GO_VERSION: ${HERDLESS_GO_VERSION:-1.27.5}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: *database-url
+
+  api:
+    <<: *api-service
+    build:
+      context: .
+      target: api
+      args:
+        GO_VERSION: ${HERDLESS_GO_VERSION:-1.27.5}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      setup:
+        condition: service_completed_successfully
+    environment:
+      DATABASE_URL: *database-url
+      HERDLESS_CONTAINER: "true"
+    ports:
+      - "127.0.0.1::8080"
 
 volumes:
   pgdata:
