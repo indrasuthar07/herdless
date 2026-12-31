@@ -16,6 +16,7 @@ const maxSourceRead = time.Second
 // Use a single instance for the lifetime of the demo process.
 type Pool struct {
 	db             *pgxpool.Pool
+	metrics        *Metrics // Set once by the API before serving.
 	source         chan struct{}
 	auxiliary      chan struct{}
 	acquireTimeout time.Duration
